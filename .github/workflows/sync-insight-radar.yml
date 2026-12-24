@@ -1,0 +1,493 @@
+name: Sync Insight Radar
+on:
+  schedule:
+    - cron: '0 3 * * *'  # 11:00 Asia/Shanghai, scheduled runs may start late
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: sync-insight-radar
+  cancel-in-progress: false
+env:
+  DATA_URL: https://shawnxiao.space/projects/insight-radar/data.json
+  RADAR: public/projects/insight-radar/data.json
+  TZ: Asia/Shanghai
+jobs:
+  prepare:
+    if: github.ref == 'refs/heads/main' && github.repository == 'yangxiao19020306-lab/yangxiao19020306-lab.github.io'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      count: ${{ steps.plan.outputs.count }}
+      added: ${{ steps.plan.outputs.added }}
+      sha: ${{ steps.plan.outputs.sha }}
+      sample: ${{ steps.plan.outputs.sample }}
+      deploy: ${{ steps.plan.outputs.deploy }}
+      archive: ${{ steps.build.outputs.archive }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+          run_install: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Prepare the validated project scripts
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/insights/scripts"
+          cd "$RUNNER_TEMP/insights/scripts"
+          cat > merge.mjs <<'MERGE'
+          // Input is data only. Do not print reports, quotes or arbitrary input in CI logs.
+          import assert from 'node:assert/strict'
+          import { createHash } from 'node:crypto'
+          import { readFileSync, writeFileSync, readdirSync, existsSync, lstatSync } from 'node:fs'
+          import { join, resolve } from 'node:path'
+          import { fileURLToPath } from 'node:url'
+
+          const fields = 'date platform url quote product category pain_point user_type hemory_relevance gtm_implication user_feedback current_solutions solution_gaps'.split(' ')
+          const hash = s => createHash('sha256').update(s).digest('hex')
+          const validDate = d => /^\d{4}-\d{2}-\d{2}$/.test(d) && Number.isFinite(Date.parse(d)) && new Date(d).toISOString().slice(0,10) === d
+          const canonical = rows => JSON.stringify(rows, null, 2) + '\n'
+          const valid = (condition, msg) => assert(condition, msg)
+          const key = r => {
+            valid(r && typeof r.url === 'string' && typeof r.quote === 'string' && r.quote.trim(), 'Missing URL or quote')
+            const u = URL.parse(r.url.trim())
+            valid(u && /^https?:$/.test(u.protocol) && !u.username && !u.password, 'Invalid URL')
+            u.hash = ''
+            u.pathname = u.pathname.replace(/\/+$/, '') || '/'
+            return hash(u.toString() + '\n' + r.quote.trim().replace(/\s+/g, ' '))
+          }
+          const index = rows => {
+            valid(Array.isArray(rows), 'Expected array')
+            const map = new Map(rows.map(r => [key(r),r]))
+            valid(map.size === rows.length, 'Duplicate normalized URL and quote')
+            return map
+          }
+          const parse = s => {
+            try { return JSON.parse(s) } catch { throw Error('Invalid JSON') }
+          }
+
+          export function merge(source, production, inbox, today) {
+            valid(validDate(today), 'Invalid run date')
+            const rows = parse(source)
+            const original = index(rows)
+            const live = index(parse(production))
+            for (const [k, v] of live) {
+              valid(original.has(k) && JSON.stringify(original.get(k)) === JSON.stringify(v), 'Production diverges from main')
+            }
+            const files = existsSync(inbox) ? readdirSync(inbox).filter(f => f.endsWith('.json')).sort() : []
+            const added = []
+            const pending = new Set()
+            for (const f of files) {
+              const date = f.slice(0,-5)
+              valid(validDate(date) && date <= today, 'Invalid or future batch date')
+              const path = join(inbox,f)
+              const st = lstatSync(path)
+              valid(st.isFile() && st.size <= 512 * 1024, 'Expected a small regular batch file')
+              const batch = parse(readFileSync(path,'utf8'))
+              valid(Array.isArray(batch) && batch.length <= 25, 'Invalid daily batch size')
+              for (const r of batch) {
+                valid(r && Object.keys(r).length === fields.length && fields.every(k => Object.hasOwn(r,k) &&
+                  typeof r[k] === 'string' && r[k].trim() && r[k].length <= 8000 &&
+                  !/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(r[k]) &&
+                  !/[\w.+-]+@[\w.-]+\.[a-z]{2,}/i.test(r[k])), 'Incorrect fields or possible private data')
+                valid(validDate(r.date) && r.date <= date, 'Evidence date exceeds report date')
+                const k = key(r)
+                valid(!pending.has(k),'Repeated batch record')
+                pending.add(k)
+                if (original.has(k)) {
+                  valid(fields.every(name => original.get(k)[name] === r[name]), 'Batch would change a saved record')
+                } else {
+                  added.push(Object.fromEntries(fields.map(name => [name,r[name]])))
+                }
+              }
+            }
+            const result = rows.concat(added)
+            index(result)
+            // Never publish from a checkout that lost any of the original 1,836 records.
+            valid(result.length >= 1836 && hash(canonical(result.slice(0,1836))) ===
+              '6b8b322ffe00ea735cb43b31e3db0ce08507293590541cb104aa6d2d5e507740','Baseline mismatch')
+            const data = added.length ? canonical(result) : source
+            const sample = added.at(-1) ?? result.at(-1)
+            return { data, stats: { count:result.length, added:added.length, sha:hash(data), sample:key(sample),
+              deploy:hash(data) !== hash(production), todayPresent:files.includes(today+'.json') } }
+          }
+
+          export function verify(data, count, sha, sample) {
+            const check = index(parse(data))
+            valid(check.size === Number(count) && sha === hash(data) && check.has(sample), 'Website verification failed')
+          }
+          if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+            const [action, file, ...args] = process.argv.slice(2)
+            const read = p => readFileSync(p,'utf8')
+            if (action === 'verify') {
+              verify(read(file),...args)
+            } else {
+              valid(action === 'merge', 'Expected merge or verify')
+              const [live,dir,today,out] = args
+              const {data,stats} = merge(read(file),read(live),dir,today)
+              writeFileSync(out,data,{flag:'wx'})
+              for (const [k,v] of Object.entries(stats)) console.log(k+'='+v)
+            }
+          }
+          MERGE
+          cat > validate_insight_data.mjs <<'CHECK'
+          import { readFile } from "node:fs/promises";
+          import { resolve } from "node:path";
+
+          const inputPath = resolve(process.argv[2] ?? "database/user_problems.json");
+          const records = JSON.parse(await readFile(inputPath, "utf8"));
+
+          if (!Array.isArray(records)) {
+            throw new Error("Insight database must be a JSON array.");
+          }
+
+          function normalizeUrl(value) {
+            const text = String(value ?? "").trim();
+            try {
+              const url = new URL(text);
+              url.hash = "";
+              url.hostname = url.hostname.toLowerCase();
+              url.pathname = url.pathname.replace(/\/+$/, "") || "/";
+              return url.toString();
+            } catch {
+              return text.toLowerCase().replace(/\/+$/, "");
+            }
+          }
+
+          function normalizeQuote(value) {
+            return String(value ?? "").trim().replace(/\s+/g, " ");
+          }
+
+          const seen = new Map();
+          const duplicates = [];
+          for (const [index, record] of records.entries()) {
+            if (!record || typeof record !== "object") {
+              throw new Error(`Record ${index + 1} is not an object.`);
+            }
+            if (!record.url || !record.quote) {
+              throw new Error(`Record ${index + 1} is missing url or quote.`);
+            }
+            const key = `${normalizeUrl(record.url)}\n${normalizeQuote(record.quote)}`;
+            if (seen.has(key)) duplicates.push([seen.get(key) + 1, index + 1]);
+            else seen.set(key, index);
+          }
+
+          if (duplicates.length) {
+            throw new Error(`Duplicate normalized URL + quote pairs: ${JSON.stringify(duplicates)}`);
+          }
+
+          const dates = records.map((record) => record.date).filter(Boolean).sort();
+          process.stdout.write(
+            `${JSON.stringify({ count: records.length, latestEvidenceDate: dates.at(-1) ?? null })}\n`,
+          );
+          CHECK
+          cat > publish_personal_insight_radar.sh <<'PUBLISH'
+          #!/usr/bin/env bash
+          set -euo pipefail
+
+          PROJECT_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+          DATA_FILE="${1:-$PROJECT_ROOT/database/user_problems.json}"
+          REPO_URL="${PERSONAL_SITE_REPO_URL:-https://github.com/yangxiao19020306-lab/yangxiao19020306-lab.github.io.git}"
+          BRANCH="${PERSONAL_SITE_BRANCH:-main}"
+          REPORT_DATE="${REPORT_DATE:-$(TZ=Asia/Shanghai date +%F)}"
+
+          if [[ ! -f "$DATA_FILE" ]]; then
+            echo "Insight database not found: $DATA_FILE" >&2
+            exit 1
+          fi
+
+          SUMMARY="$(node "$PROJECT_ROOT/scripts/validate_insight_data.mjs" "$DATA_FILE")"
+          COUNT="$(printf '%s' "$SUMMARY" | jq -r '.count')"
+
+          WORK_DIR="$(mktemp -d /tmp/hemory-personal-site.XXXXXX)"
+          SITE_REPO="$WORK_DIR/repo"
+          SITE_SOURCE="$WORK_DIR/source"
+
+          cleanup() {
+            rm -rf "$WORK_DIR"
+          }
+          trap cleanup EXIT
+
+          git clone --depth 1 --branch "$BRANCH" "$REPO_URL" "$SITE_REPO"
+          if [[ -n "${EXPECTED_MAIN:-}" && "$(git -C "$SITE_REPO" rev-parse HEAD)" != "$EXPECTED_MAIN" ]]; then
+            echo 'Remote branch changed after validation. Recheck the latest source before publishing.' >&2
+            exit 1
+          fi
+
+          if [[ ! -f "$SITE_REPO/site.tar.gz" ]]; then
+            echo "Personal site source archive is missing: site.tar.gz" >&2
+            exit 1
+          fi
+
+          mkdir -p "$SITE_SOURCE"
+          tar -xzf "$SITE_REPO/site.tar.gz" -C "$SITE_SOURCE"
+
+          RADAR_DIR="$SITE_SOURCE/public/projects/insight-radar"
+          if [[ ! -d "$RADAR_DIR" ]]; then
+            echo "Insight Radar source directory is missing: $RADAR_DIR" >&2
+            exit 1
+          fi
+
+          node - "$RADAR_DIR/data.json" "$DATA_FILE" <<'CHECK_HISTORY'
+          const {readFileSync} = require('node:fs')
+          const {isDeepStrictEqual} = require('node:util')
+          const [oldRows, newRows] = process.argv.slice(2).map(p => JSON.parse(readFileSync(p, 'utf8')))
+          if (!Array.isArray(oldRows) || !isDeepStrictEqual(oldRows, newRows.slice(0,oldRows.length))) {
+            throw Error('Existing website history is missing, reordered or changed. Reconcile it first.')
+          }
+          CHECK_HISTORY
+          cp "$DATA_FILE" "$RADAR_DIR/data.json"
+          cmp -s "$DATA_FILE" "$RADAR_DIR/data.json"
+          node "$PROJECT_ROOT/scripts/validate_insight_data.mjs" "$RADAR_DIR/data.json" >/dev/null
+
+          (
+            cd "$SITE_SOURCE"
+            pnpm install --frozen-lockfile
+            pnpm build
+          )
+
+          if [[ ! -f "$SITE_SOURCE/dist/client/projects/insight-radar/data.json" ]]; then
+            echo "Built Insight Radar data file is missing." >&2
+            exit 1
+          fi
+
+          cmp -s "$DATA_FILE" "$SITE_SOURCE/dist/client/projects/insight-radar/data.json"
+
+          tar \
+            --exclude='./node_modules' \
+            --exclude='./dist' \
+            -czf "$SITE_REPO/site.tar.gz" \
+            -C "$SITE_SOURCE" .
+
+          if [[ -n "${PUBLISH_ARCHIVE_PATH:-}" ]]; then
+            cp "$SITE_REPO/site.tar.gz" "$PUBLISH_ARCHIVE_PATH"
+          fi
+
+          if [[ "${PUBLISH_MODE:-push}" == "prepare" ]]; then
+            printf '{"status":"prepared","archive":"%s","count":%s,"reportDate":"%s"}\n' \
+              "${PUBLISH_ARCHIVE_PATH:-$SITE_REPO/site.tar.gz}" "$COUNT" "$REPORT_DATE"
+            exit 0
+          fi
+
+          git -C "$SITE_REPO" add site.tar.gz
+          if git -C "$SITE_REPO" diff --cached --quiet; then
+            echo "Personal site already contains the validated Insight Radar data."
+            echo "$SUMMARY"
+            exit 0
+          fi
+
+          git -C "$SITE_REPO" commit -m "Update Insight Radar data for $REPORT_DATE"
+          if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
+            git -C "$SITE_REPO" \
+              -c credential.helper= \
+              -c credential.https://github.com.helper='!gh auth git-credential' \
+              push origin "$BRANCH"
+          else
+            git -C "$SITE_REPO" push origin "$BRANCH"
+          fi
+
+          COMMIT_SHA="$(git -C "$SITE_REPO" rev-parse HEAD)"
+          printf '{"status":"pushed","commit":"%s","count":%s,"reportDate":"%s"}\n' \
+            "$COMMIT_SHA" "$COUNT" "$REPORT_DATE"
+          PUBLISH
+      - name: Check production, base archive and dated batches
+        id: plan
+        run: |
+          set -euo pipefail
+          test ! -e "release-overrides/$RADAR"
+          root="$RUNNER_TEMP/insights"
+          tar -xOzf site.tar.gz "./$RADAR" > "$root/original.json"
+          curl -fsSL --max-time 45 --retry 3 "$DATA_URL?v=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" -o "$root/live.json"
+          node "$root/scripts/merge.mjs" merge "$root/original.json" "$root/live.json" insight-radar-inbox "$(date +%F)" "$root/next.json" > "$root/stats"
+          node "$root/scripts/validate_insight_data.mjs" "$root/next.json"
+          cat "$root/stats" | tee -a "$GITHUB_OUTPUT" >> "$GITHUB_STEP_SUMMARY"
+          if grep -qx todayPresent=false "$root/stats"; then
+            echo '::warning::No batch for today. Missing input does not mean zero findings.'
+          fi
+      - name: Rebuild against current main, check bytes and prepare only site.tar.gz
+        id: build
+        if: steps.plan.outputs.added != '0'
+        env:
+          PUBLISH_MODE: prepare
+          PUBLISH_ARCHIVE_PATH: ${{ runner.temp }}/insights/site.tar.gz
+          EXPECTED_MAIN: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/insights"
+          bash scripts/publish_personal_insight_radar.sh "$PWD/next.json"
+          tar -xOzf site.tar.gz "./$RADAR" | cmp - next.json
+          echo "archive=$(sha256sum site.tar.gz | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        if: steps.plan.outputs.added != '0'
+        with:
+          name: insight-source-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/insights/site.tar.gz
+          retention-days: 1
+          if-no-files-found: error
+  publish:
+    needs: prepare
+    if: needs.prepare.outputs.deploy == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        if: needs.prepare.outputs.added != '0'
+        with:
+          name: insight-source-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/validated
+      - name: Push one archive with a temporary job token and trigger the existing Pages workflow
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ADDED: ${{ needs.prepare.outputs.added }}
+          EXPECTED: ${{ needs.prepare.outputs.archive }}
+          DATA_SHA: ${{ needs.prepare.outputs.sha }}
+        run: |
+          set -euo pipefail
+          git config --local user.name 'github-actions[bot]'
+          git config --local user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          remote_head() { git ls-remote --exit-code origin refs/heads/main | cut -f1; }
+          test "$(remote_head)" = "$GITHUB_SHA"
+          if [ "$ADDED" != 0 ]; then
+            test -f "$RUNNER_TEMP/validated/site.tar.gz"
+            test "$(sha256sum "$RUNNER_TEMP/validated/site.tar.gz" | cut -d' ' -f1)" = "$EXPECTED"
+            cp "$RUNNER_TEMP/validated/site.tar.gz" site.tar.gz
+            test "$(tar -xOzf site.tar.gz "./$RADAR" | sha256sum | cut -d' ' -f1)" = "$DATA_SHA"
+            git add -- site.tar.gz
+            test "$(git diff --cached --name-only)" = site.tar.gz
+            git commit -m "Sync Insight Radar for $(date +%F)"
+            git -c credential.helper= -c 'credential.https://github.com.helper=!gh auth git-credential' push origin HEAD:refs/heads/main
+          fi
+          test "$(remote_head)" = "$(git rev-parse HEAD)"
+          gh workflow run deploy-pages.yml --ref main
+  verify:
+    needs: [prepare, publish]
+    if: always() && needs.prepare.result == 'success' && (needs.publish.result == 'success' || needs.prepare.outputs.deploy == 'false')
+    runs-on: ubuntu-latest
+    timeout-minutes: 16
+    permissions: {}
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Check production hash, count and URL-quote fingerprint
+        env:
+          COUNT: ${{ needs.prepare.outputs.count }}
+          SHA: ${{ needs.prepare.outputs.sha }}
+          SAMPLE: ${{ needs.prepare.outputs.sample }}
+        run: |
+          set -eu
+          cat > merge.mjs <<'MERGE'
+          // Input is data only. Do not print reports, quotes or arbitrary input in CI logs.
+          import assert from 'node:assert/strict'
+          import { createHash } from 'node:crypto'
+          import { readFileSync, writeFileSync, readdirSync, existsSync, lstatSync } from 'node:fs'
+          import { join, resolve } from 'node:path'
+          import { fileURLToPath } from 'node:url'
+
+          const fields = 'date platform url quote product category pain_point user_type hemory_relevance gtm_implication user_feedback current_solutions solution_gaps'.split(' ')
+          const hash = s => createHash('sha256').update(s).digest('hex')
+          const validDate = d => /^\d{4}-\d{2}-\d{2}$/.test(d) && Number.isFinite(Date.parse(d)) && new Date(d).toISOString().slice(0,10) === d
+          const canonical = rows => JSON.stringify(rows, null, 2) + '\n'
+          const valid = (condition, msg) => assert(condition, msg)
+          const key = r => {
+            valid(r && typeof r.url === 'string' && typeof r.quote === 'string' && r.quote.trim(), 'Missing URL or quote')
+            const u = URL.parse(r.url.trim())
+            valid(u && /^https?:$/.test(u.protocol) && !u.username && !u.password, 'Invalid URL')
+            u.hash = ''
+            u.pathname = u.pathname.replace(/\/+$/, '') || '/'
+            return hash(u.toString() + '\n' + r.quote.trim().replace(/\s+/g, ' '))
+          }
+          const index = rows => {
+            valid(Array.isArray(rows), 'Expected array')
+            const map = new Map(rows.map(r => [key(r),r]))
+            valid(map.size === rows.length, 'Duplicate normalized URL and quote')
+            return map
+          }
+          const parse = s => {
+            try { return JSON.parse(s) } catch { throw Error('Invalid JSON') }
+          }
+
+          export function merge(source, production, inbox, today) {
+            valid(validDate(today), 'Invalid run date')
+            const rows = parse(source)
+            const original = index(rows)
+            const live = index(parse(production))
+            for (const [k, v] of live) {
+              valid(original.has(k) && JSON.stringify(original.get(k)) === JSON.stringify(v), 'Production diverges from main')
+            }
+            const files = existsSync(inbox) ? readdirSync(inbox).filter(f => f.endsWith('.json')).sort() : []
+            const added = []
+            const pending = new Set()
+            for (const f of files) {
+              const date = f.slice(0,-5)
+              valid(validDate(date) && date <= today, 'Invalid or future batch date')
+              const path = join(inbox,f)
+              const st = lstatSync(path)
+              valid(st.isFile() && st.size <= 512 * 1024, 'Expected a small regular batch file')
+              const batch = parse(readFileSync(path,'utf8'))
+              valid(Array.isArray(batch) && batch.length <= 25, 'Invalid daily batch size')
+              for (const r of batch) {
+                valid(r && Object.keys(r).length === fields.length && fields.every(k => Object.hasOwn(r,k) &&
+                  typeof r[k] === 'string' && r[k].trim() && r[k].length <= 8000 &&
+                  !/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(r[k]) &&
+                  !/[\w.+-]+@[\w.-]+\.[a-z]{2,}/i.test(r[k])), 'Incorrect fields or possible private data')
+                valid(validDate(r.date) && r.date <= date, 'Evidence date exceeds report date')
+                const k = key(r)
+                valid(!pending.has(k),'Repeated batch record')
+                pending.add(k)
+                if (original.has(k)) {
+                  valid(fields.every(name => original.get(k)[name] === r[name]), 'Batch would change a saved record')
+                } else {
+                  added.push(Object.fromEntries(fields.map(name => [name,r[name]])))
+                }
+              }
+            }
+            const result = rows.concat(added)
+            index(result)
+            // Never publish from a checkout that lost any of the original 1,836 records.
+            valid(result.length >= 1836 && hash(canonical(result.slice(0,1836))) ===
+              '6b8b322ffe00ea735cb43b31e3db0ce08507293590541cb104aa6d2d5e507740','Baseline mismatch')
+            const data = added.length ? canonical(result) : source
+            const sample = added.at(-1) ?? result.at(-1)
+            return { data, stats: { count:result.length, added:added.length, sha:hash(data), sample:key(sample),
+              deploy:hash(data) !== hash(production), todayPresent:files.includes(today+'.json') } }
+          }
+
+          export function verify(data, count, sha, sample) {
+            const check = index(parse(data))
+            valid(check.size === Number(count) && sha === hash(data) && check.has(sample), 'Website verification failed')
+          }
+          if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+            const [action, file, ...args] = process.argv.slice(2)
+            const read = p => readFileSync(p,'utf8')
+            if (action === 'verify') {
+              verify(read(file),...args)
+            } else {
+              valid(action === 'merge', 'Expected merge or verify')
+              const [live,dir,today,out] = args
+              const {data,stats} = merge(read(file),read(live),dir,today)
+              writeFileSync(out,data,{flag:'wx'})
+              for (const [k,v] of Object.entries(stats)) console.log(k+'='+v)
+            }
+          }
+          MERGE
+          for attempt in $(seq 1 30); do
+            if curl -fsSL --max-time 12 "$DATA_URL?v=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$attempt" -o live.json && node merge.mjs verify live.json "$COUNT" "$SHA" "$SAMPLE" 2>/dev/null; then
+              echo "Verified $COUNT records and SHA-256 $SHA on production" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            sleep 15
+          done
+          echo '::error::Website not verified. Check deploy-pages.yml before retrying.'
+          exit 1
