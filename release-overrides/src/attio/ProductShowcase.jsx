@@ -1,0 +1,14 @@
+import {observeSize} from './observeSize.js';
+import React,{useState,useRef,useEffect} from 'react';
+import {ArrowUpRight,ArrowRight} from 'lucide-react';
+// Adapted from Refero / Attio's Feature Tab Bar: three equal columns,
+// ink active rule, framed product surface. Preview content is our real app.
+export default function ProductShowcase({products,locale}){
+ const [selected,setSelected]=useState(0),[ready,setReady]=useState(false);
+ const tabs=useRef([]),container=useRef(null);const [width,setWidth]=useState(1000);const zh=locale==='zh';
+ useEffect(() => observeSize(container.current, setWidth), []);
+ function choose(i){if(i!==selected){setReady(false);setSelected(i)}}
+ const p=products[selected],small=width<620,frameWidth=small?width:1180,scale=small?1:Math.min(1,width/frameWidth);
+ const steps=zh?['倾听用户','判断市场','执行增长']:['Listen','Decide','Execute'];
+ return <div className="product-showcase" data-theme={selected}><div className="showcase-tabs" role="tablist" aria-label={zh?'选择工具预览':'Choose a tool'}>{products.map((item,i)=><button key={item.url} ref={e=>tabs.current[i]=e} id={`product-tab-${i}`} role="tab" aria-selected={selected===i} aria-controls="product-panel" tabIndex={selected===i?0:-1} onClick={()=>choose(i)} onKeyDown={e=>{if(['ArrowLeft','ArrowRight','Home','End'].includes(e.key)){e.preventDefault();const next=e.key==='Home'?0:e.key==='End'?2:(i+(e.key==='ArrowRight'?1:2))%3;choose(next);tabs.current[next].focus()}}}><span className="showcase-step">0{i+1} / {steps[i]}</span><strong>{item.title}</strong><ArrowRight size={16}/></button>)}</div><div id="product-panel" role="tabpanel" aria-labelledby={`product-tab-${selected}`}><div className="showcase-caption"><p key={selected}>{p.description}</p><a href={p.url} target="_blank" rel="noreferrer">{zh?'打开完整工具':'Open full tool'}<ArrowUpRight size={16}/></a></div><div className="showcase-grid"><div className="showcase-window"><div className="showcase-window-bar"><span className="window-path">shawn / {['insight-radar','gtm-intelligence','social-calendar'][selected]}</span><span>{zh?'可交互预览':'Interactive preview'}</span></div><div className="showcase-viewport" ref={container} style={{height:small?500:Math.round(680*scale)}}><span className="preview-loading" role="status">{ready?'':zh?'正在载入工具…':'Loading tool…'}</span><iframe key={p.url} title={zh?`${p.title}交互预览`:`Interactive ${p.title} preview`} src={`${p.url}?embed=1`} loading="lazy" onLoad={()=>setReady(true)} className={ready?'ready':''} style={{width:frameWidth,height:small?500:680,transform:`scale(${scale})`}}/></div></div></div><div className="showcase-foot"><span>{zh?'独立构思 · 研究 · 设计 · 开发':'Independent research, design & development'}</span><span>{zh?'公开快照，可直接尝试筛选和查看详情':'Public snapshots. Try filters and open details.'}</span></div></div></div>
+}

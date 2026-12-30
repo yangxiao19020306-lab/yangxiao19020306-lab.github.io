@@ -1,4 +1,5 @@
 import {ArrowRight, ArrowUpRight, Plus, Play, Mail, Copy, Check, Menu, X} from 'lucide-react';
+import {observeSize} from './observeSize.js';
 import ProductShowcase from './ProductShowcase.jsx';
 import ProductHuntAward from './ProductHuntAward.jsx';
 import React, {useEffect, useRef, useState} from 'react';
@@ -52,13 +53,15 @@ function Heading({label,title,copy}){return <header className="section-heading" 
 
 function MediaDialog({kind,locale,onClose}) {
  const dialog=useRef(null),video=useRef(null),timer=useRef(null);const [closing,setClosing]=useState(false);const zh=locale==='zh';
- useEffect(()=>{const opener=document.activeElement;const previous=document.body.style.overflow;document.body.style.overflow='hidden';dialog.current.showModal();if(kind==='video')video.current?.play().catch(()=>{});return()=>{clearTimeout(timer.current);video.current?.pause();document.body.style.overflow=previous;opener?.focus({preventScroll:true});}},[kind]);
- function close(){if(closing)return;video.current?.pause();setClosing(true);if(matchMedia('(prefers-reduced-motion: reduce)').matches)onClose();else timer.current=setTimeout(onClose,160);}
+ useEffect(()=>{const opener=document.activeElement;const previous=document.body.style.overflow;document.body.style.overflow='hidden';if (dialog.current.showModal) dialog.current.showModal();
+ else dialog.current.setAttribute('open', '');
+ if(kind==='video')video.current?.play()?.catch(()=>{});return()=>{clearTimeout(timer.current);video.current?.pause();document.body.style.overflow=previous;opener?.focus({preventScroll:true});}},[kind]);
+ function close(){if(closing)return;video.current?.pause();setClosing(true);if(!window.matchMedia || window.matchMedia('(prefers-reduced-motion: reduce)').matches)onClose();else timer.current=setTimeout(onClose,160);}
  return <dialog ref={dialog} className={`media-dialog ${closing?'is-closing':''}`} aria-labelledby="media-title" onCancel={e=>{e.preventDefault();close();}} onClick={e=>{if(e.target===e.currentTarget)close();}}><div className="media-surface"><header><h2 id="media-title">{kind==='video'?'Typeless × MrBeast':zh?'MrBeast 的公开推荐':'MrBeast’s public recommendation'}</h2><button autoFocus className="media-close icon-button" onClick={close} aria-label={zh?'关闭预览':'Close preview'}><Icon name="close"/></button></header>{kind==='video'?<video ref={video} controls playsInline preload="metadata" poster="/assets/mrbeast/poster.jpg" src="/assets/mrbeast/campaign.mp4" aria-label={zh?'合作视频':'Campaign video'}/>:<div className="evidence-viewport" tabIndex="0" role="region" aria-label={zh?'推荐截图，可左右滚动':'Recommendation screenshot, scroll horizontally'}><img src="/assets/mrbeast/post-evidence.png" width="1224" height="280" alt="MrBeast (@MrBeast): Typeless is a massive game changer, definitely give it a try! Mar 23, 2026. 154.1K Views."/></div>}<p>{kind==='video'?(zh?'合作视频 · 约 58 秒':'Campaign video · About 58 seconds'):(zh?'154.1K 为截图时该帖的浏览量。左右滑动或缩放查看细节。':'154.1K views at capture time. Scroll horizontally or zoom to inspect details.')}</p></div></dialog>;
 }
 function SectionNav({labels,ids,active,label}){
  const ref=useRef(null);const [line,setLine]=useState({opacity:0});
- useEffect(()=>{const nav=ref.current;function measure(){const link=nav.querySelector('[aria-current]');setLine(link?{width:link.offsetWidth,transform:`translateX(${link.offsetLeft}px)`,opacity:1}:{opacity:0});}measure();const observer=new ResizeObserver(measure);observer.observe(nav);return()=>observer.disconnect();},[active,labels]);
+ useEffect(()=>{const nav=ref.current;function measure(){const link=nav.querySelector('[aria-current]');setLine(link?{width:link.offsetWidth,transform:`translateX(${link.offsetLeft}px)`,opacity:1}:{opacity:0});}measure();return observeSize(nav,measure);},[active,labels]);
  return <nav ref={ref} className="desktop-nav" aria-label={label}>{labels.map((text,i)=><a key={ids[i]} href={`#${ids[i]}`} aria-current={active===ids[i]?'location':undefined}>{text}</a>)}<span className="nav-indicator" style={line} aria-hidden="true"/></nav>;
 }
 function Campaign({locale,openCase}) {
@@ -87,9 +90,25 @@ export default function App(){
  useEffect(()=>{document.documentElement.lang=locale==='zh'?'zh-CN':'en';document.title=content.meta.title;document.querySelector('meta[name="description"]')?.setAttribute('content',content.meta.description);try{localStorage.setItem('shawn-portfolio:locale:v1',locale)}catch{}},[locale,content]);
  useEffect(()=>{function hash(){const id=location.hash.replace('#case-','');if(ids.includes(id))setOpen(id)}hash();window.addEventListener('hashchange',hash);return()=>window.removeEventListener('hashchange',hash)},[]);
  useEffect(()=>{if(!menu)return;const outside=e=>{if(!header.current?.contains(e.target))setMenu(false)};const esc=e=>{if(e.key==='Escape'){setMenu(false);menuButton.current?.focus()}};document.addEventListener('pointerdown',outside);document.addEventListener('keydown',esc);return()=>{document.removeEventListener('pointerdown',outside);document.removeEventListener('keydown',esc)}},[menu]);
- useEffect(()=>{const m=matchMedia('(min-width: 900px)');const close=()=>setMenu(false);m.addEventListener('change',close);return()=>m.removeEventListener('change',close)},[]);
+ useEffect(()=>{
+   if (!window.matchMedia) return;
+   const media = window.matchMedia('(min-width: 900px)');
+   const close = () => setMenu(false);
+   if (media.addEventListener) {
+     media.addEventListener('change', close);
+     return () => media.removeEventListener('change', close);
+   }
+   // Older WebKit exposes only the original MediaQueryList listener API.
+   if (media.addListener) {
+     media.addListener(close);
+     return () => media.removeListener(close);
+   }
+ },[]);
  useEffect(()=>{let frame;const sections=[...document.querySelectorAll('section[data-nav]')];function update(){frame=null;const marker=Math.max(110,innerHeight*.25);let next='';for(const section of sections){if(section.getBoundingClientRect().top<=marker)next=section.id;}if(document.querySelector('#contact').getBoundingClientRect().top<=marker)next='';setActive(next);}function queue(){if(!frame)frame=requestAnimationFrame(update);}update();window.addEventListener('scroll',queue,{passive:true});window.addEventListener('resize',queue);return()=>{cancelAnimationFrame(frame);window.removeEventListener('scroll',queue);window.removeEventListener('resize',queue);}},[]);
- useEffect(()=>{if(matchMedia('(prefers-reduced-motion: reduce)').matches)return;const observer=new IntersectionObserver(entries=>entries.forEach(e=>{if(e.isIntersecting){e.target.classList.add('revealed');observer.unobserve(e.target)}}),{threshold:0.05});document.querySelectorAll('[data-reveal]').forEach(el=>{if(el.getBoundingClientRect().top>innerHeight){el.classList.add('will-reveal');observer.observe(el)}});return()=>observer.disconnect()},[]);
+ useEffect(()=>{
+   if (typeof IntersectionObserver !== 'function' || !window.matchMedia ||
+       window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+   const observer=new IntersectionObserver(entries=>entries.forEach(e=>{if(e.isIntersecting){e.target.classList.add('revealed');observer.unobserve(e.target)}}),{threshold:0.05});document.querySelectorAll('[data-reveal]').forEach(el=>{if(el.getBoundingClientRect().top>innerHeight){el.classList.add('will-reveal');observer.observe(el)}});return()=>observer.disconnect()},[]);
  useEffect(()=>()=>clearTimeout(copyTimer.current),[]);
  async function copyEmail(){clearTimeout(copyTimer.current);try{await navigator.clipboard.writeText('sheep1902@163.com');setCopy('success')}catch{setCopy('failed')}copyTimer.current=setTimeout(()=>setCopy('idle'),3000)}
  function toggleCase(id){if(open===id){document.querySelector(`#case-${id} .case-trigger`)?.focus({preventScroll:true});setOpen(null)}else setOpen(id)}
